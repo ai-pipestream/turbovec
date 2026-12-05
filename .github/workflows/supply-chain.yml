@@ -48,9 +48,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The fork's Forgejo runner image ships no Rust toolchain, so install
+      # one rather than relying on a preinstalled cargo.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       # cargo-deny reads Cargo.toml / Cargo.lock metadata only — it never
-      # builds the crate, so no OpenBLAS or extra toolchain beyond the
-      # preinstalled cargo is required.
+      # builds the crate, so no OpenBLAS is required.
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked
       # advisories → RustSec vulnerabilities + yanked crates.

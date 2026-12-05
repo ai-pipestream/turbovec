@@ -27,6 +27,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # Every job that runs cargo installs its toolchain explicitly. The
+      # fork's Forgejo runner image (`ubuntu-latest` there) has no Rust
+      # toolchain, so a job that assumes a preinstalled cargo or
+      # rustup fails with "command not found" before it tests anything.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
       # Require the AVX2 kernels to actually execute rather than be
       # skipped. The identity tests check every SIMD path the host can
       # run and silently skip the rest, so without this a runner that
@@ -91,6 +99,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: turbovec debug tests (all suites except io_v6)
         shell: bash
@@ -165,14 +177,18 @@ jobs:
         with:
           persist-credentials: false
 
-      # Same shape as the MSRV job below: rustup rather than a third-party
-      # action, so there is one less pinned SHA to keep current.
+      # Same shape as the MSRV job below: the runner image has no rustup, so
+      # the toolchain action installs it along with the pinned toolchain, its
+      # clippy and the aarch64 std the second pass checks against.
       - name: Install the pinned toolchain
-        run: |
-          rustup toolchain install "$RUST_CLIPPY_VERSION" \
-            --profile minimal --component clippy
-          rustup +"$RUST_CLIPPY_VERSION" target add aarch64-unknown-linux-gnu
-          cargo +"$RUST_CLIPPY_VERSION" clippy --version
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_CLIPPY_VERSION }}
+          components: clippy
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Show the pinned clippy
+        run: cargo +"$RUST_CLIPPY_VERSION" clippy --version
 
       # Two passes, because a one-architecture lint is how this leg was broken
       # in the first place. The runner is x86_64, so without the second pass
@@ -254,7 +270,9 @@ jobs:
           echo "Declared MSRV: $v"
 
       - name: Install the declared toolchain
-        run: rustup toolchain install ${{ steps.msrv.outputs.version }} --profile minimal
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
 
       - name: Build both packages on it
         run: |
@@ -287,6 +305,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - name: Compute encode fingerprint
         shell: bash
@@ -363,6 +385,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -455,6 +481,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
       # Build with 3.11 — maturin needs an interpreter it supports, and the
       # abi3 wheel it produces is not tied to it.
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -507,6 +537,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:

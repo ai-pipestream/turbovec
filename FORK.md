@@ -119,6 +119,16 @@ already. `src/planes_fork_tests.rs` pins the equality at 2 and 4 bits
 (masks, seeded floors, k = 1 to past n) and pins what the staged default
 does and does not keep stable across thread counts.
 
+**CI toolchain install.** The fork's CI runs on Forgejo, whose
+`ubuntu-latest` runner image has no Rust toolchain, unlike the
+GitHub-hosted image upstream's workflows were written against. Every job
+in `ci.yml`, `supply-chain.yml` and `mutants.yml` that runs cargo or
+rustup therefore installs its toolchain with `dtolnay/rust-toolchain`
+first: stable for the test and build jobs, the pinned clippy version for
+Clippy, the declared `rust-version` for MSRV. The patch changes only
+workflow files. The `macos-14` and `windows-latest` jobs keep their
+matrix entries; no fork runner serves those labels, so they wait for one.
+
 ## How they are used together
 
 A coordinator fans a query out to N shard indexes, all calibrated
