@@ -6,7 +6,7 @@ patches open up the ability to shard one index across many machines and
 have those shards collaborate on a query — the pieces turbovec needs to
 scale horizontally without changing what it computes. The patches exist
 for that collaboration; they do not alter single-index behavior when unused.
-The `main` branch (and `turbovec-pipestream-s23`) carries them rebased onto
+The `main` branch (and `turbovec-pipestream-s25`) carries them rebased onto
 upstream `main` (`scripts/sync-upstream.sh`), and
 [protomolt-search](https://github.com/ai-pipestream/protomolt-search) is
 the distributed engine built on top.
@@ -48,7 +48,9 @@ the same kernel as a top-k search with the floor seeded, so emitted
 scores are bitwise identical to a top-k of the same query batch. This
 is the collector for a coordinator that owns k itself and relays the
 merged k-th best back as the floor while several shards scan in
-tandem.
+tandem. `try_search_streaming_controlled` additionally polls a control
+callback before every scan chunk so cancellation and floor raises take
+effect even when the active floor suppresses every candidate in a chunk.
 
 **Mapped serving of v7 and v8 images.** `TurboQuantIndex::load_mapped` serves
 a v7 or v8 image (either unit layout) from its file through a memory map (`turbovec/src/mapped.rs`):
@@ -89,20 +91,29 @@ already ordered global window in linear time, reusing one scratch buffer.
 It does not re-sort an expanding candidate list per chunk; result windows
 of 10,000 or more are an ordinary serving shape for the product.
 
-**The 2-bit planes layout (upstream #549).** Upstream's opt-in
-two-stage 2-bit search (`TURBOVEC_2BIT_PLANES=1`) scans a sign plane for
-a shortlist and rescores it exactly. The floor cannot gate the sign scan,
+**Bounded row-encoding reads.** `TurboQuantIndex::stored_rows` copies a row
+range's bit-plane packed codes and per-vector scales out one 32-row block at
+a time from whichever layout the index already holds — packed rows, the
+classic or planes blocked cache, or mapped pages assembled outside the search
+chunk cache — without materializing `packed_codes` or evicting active search
+chunks. Callers verifying or compacting sealed segments read row transcripts
+in bounded slices regardless of index size.
+
+**The 2- and 4-bit planes layout.** Upstream 1.1 searches a planes-gated
+2- or 4-bit index in stages by default, scanning a sign plane for a
+shortlist (`TURBOVEC_2BIT_PLANES=0` and `TURBOVEC_4BIT_PLANES=0` opt out)
+and rescoring the best rows exactly. The floor cannot gate the sign scan,
 whose scores are estimates, so on that path it applies to the exact
 rescored rows: sub-floor entries become the usual `(NEG_INFINITY, -1)`
-padding. Streaming over a planes cache asks each chunk for every row, so
-the shortlist covers the chunk and every emitted score is the exact
-rescore. Stored rows read a planes cache through `planes_to_seq`. Mapped
-images are always assembled in the classic layout. On the classic path
-the floor rides upstream's own per-query starting thresholds (`seed`),
-which reach every heap-init site the patch used to touch by hand.
-`src/planes_fork_tests.rs` pins all three against the classic layout; it
-runs only on a host whose kernels read the layout (aarch64, or x86 with
-AVX-512 VBMI).
+padding. Streaming over a planes cache slices sign and low regions via
+`pack::planes_geom` and asks each chunk for every row, so the shortlist
+covers the chunk and every emitted score is the exact rescore. Stored rows
+read a planes cache through `planes_to_seq`. Mapped images are always
+assembled in the classic layout. On the classic path the floor rides
+upstream's own per-query starting thresholds (`seed`).
+`src/planes_fork_tests.rs` pins 2- and 4-bit behavior against the classic
+layout on hosts whose kernels read the layout (aarch64, or x86 with AVX-512
+VBMI + VNNI).
 
 **Exhaustive top-k over the planes layout.** Upstream 1.1 searches an
 index whose cache is in the bit-plane layout in stages (sign-plane
