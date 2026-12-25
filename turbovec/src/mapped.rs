@@ -18,10 +18,10 @@
 //! [`crate::io_v7::load_image`] does), and runs the same
 //! stored-to-native transform the loader runs, so the kernel reads the
 //! same bytes it would read from a loaded index and produces the same
-//! scores bit for bit. The chunk cache is bounded ("paged"): chunks are
-//! assembled when a scan reaches them and the least recently used ones
-//! are dropped past the budget, so resident memory stays at the budget
-//! plus whatever the page cache keeps, never the image.
+//! scores bit for bit. Assembled chunks are kept while the image's
+//! [`ChunkCache`] has room for them; the rows past its budget are
+//! assembled again by each scan, so resident memory stays at the budget
+//! plus whatever the page cache keeps.
 //!
 //! A mapped index is read-only. The file and its backing storage must not
 //! change while it is mapped: the caller owns that safety guarantee (an
@@ -29,18 +29,23 @@
 //! carry a checksum for every block unit, so validation cannot substitute
 //! for that immutability requirement.
 
-use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use crate::chunk_cache::ChunkCache;
 use crate::io_v7::{parse_image, Geo, ParsedImage};
 use crate::pack;
 use crate::BLOCK;
 
-/// Default budget for assembled chunks held in memory: enough for a
-/// handful of in-flight scans without holding the image.
+/// Budget of the private [`ChunkCache`] an image gets when its opener does
+/// not name one.
 pub const DEFAULT_CHUNK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Rows in one kept unit. Scans may ask for chunks of any size; keeping
+/// one fixed size means a row is held once, whoever asked for it first.
+const UNIT_ROWS: usize = 8192;
 
 /// One assembled chunk: whole blocks from `base`, in the kernel's
 /// native layout, with their scales.
@@ -51,46 +56,40 @@ pub(crate) struct Chunk {
     pub scales: Vec<f32>,
 }
 
-impl Chunk {
-    fn bytes(&self) -> usize {
-        self.codes.len() + self.scales.len() * 4
+/// The rows a scan asked for: a window of a kept unit, or a chunk that
+/// lives as long as the scan holds it.
+pub(crate) enum ChunkRows<'a> {
+    Kept {
+        codes: &'a [u8],
+        scales: &'a [f32],
+    },
+    Assembled(Chunk),
+}
+
+impl ChunkRows<'_> {
+    /// Native-layout code bytes of the whole blocks that hold the rows.
+    pub(crate) fn codes(&self) -> &[u8] {
+        match self {
+            Self::Kept { codes, .. } => codes,
+            Self::Assembled(chunk) => &chunk.codes,
+        }
+    }
+
+    pub(crate) fn scales(&self) -> &[f32] {
+        match self {
+            Self::Kept { scales, .. } => scales,
+            Self::Assembled(chunk) => &chunk.scales,
+        }
     }
 }
 
-/// Least-recently-used chunk cache under a byte budget.
-struct PagedCache {
-    budget: usize,
-    used: usize,
-    order: VecDeque<(usize, usize)>,
-    chunks: HashMap<(usize, usize), Arc<Chunk>>,
-}
-
-impl PagedCache {
-    fn get(&mut self, key: (usize, usize)) -> Option<Arc<Chunk>> {
-        let chunk = self.chunks.get(&key)?.clone();
-        if let Some(pos) = self.order.iter().position(|k| *k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key);
-        Some(chunk)
-    }
-
-    fn insert(&mut self, key: (usize, usize), chunk: Arc<Chunk>) {
-        if self.chunks.contains_key(&key) {
-            return;
-        }
-        self.used += chunk.bytes();
-        self.chunks.insert(key, chunk);
-        self.order.push_back(key);
-        while self.used > self.budget && self.order.len() > 1 {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(dropped) = self.chunks.remove(&old) {
-                self.used -= dropped.bytes();
-            }
-        }
-    }
+/// [`UNIT_ROWS`] rows of the image, assembled once and then kept.
+#[derive(Default)]
+struct Unit {
+    kept: OnceLock<Chunk>,
+    /// Held by the one scan that assembles the unit while the others that
+    /// reached it wait for the result.
+    assembling: Mutex<()>,
 }
 
 pub(crate) struct MappedImage {
@@ -112,7 +111,19 @@ pub(crate) struct MappedImage {
     tqplus_scale: Vec<f32>,
     generation: u64,
     src: String,
-    cache: Mutex<PagedCache>,
+    cache: Arc<ChunkCache>,
+    units: Box<[Unit]>,
+}
+
+impl Drop for MappedImage {
+    fn drop(&mut self) {
+        let kept = (0..self.units.len())
+            .filter(|&u| self.units[u].kept.get().is_some())
+            .map(|u| self.assembled_bytes(self.unit_rows(u).len()))
+            .sum();
+        self.cache
+            .image_dropped(self.assembled_bytes(self.n_vectors), kept);
+    }
 }
 
 impl std::fmt::Debug for MappedImage {
@@ -134,7 +145,7 @@ impl MappedImage {
     ///
     /// `path` and its backing storage must remain unchanged and untruncated
     /// for the lifetime of the returned mapping and all of its clones.
-    pub(crate) unsafe fn open(path: &Path, cache_bytes: usize) -> io::Result<Self> {
+    pub(crate) unsafe fn open(path: &Path, cache: Arc<ChunkCache>) -> io::Result<Self> {
         if !crate::io_v7::is_v7(path) {
             return Err(crate::io::legacy_format_error(path));
         }
@@ -162,7 +173,8 @@ impl MappedImage {
                 "bit-plane units with a geometry that has no planes layout",
             ));
         }
-        Ok(MappedImage {
+        let units = parsed.n_vectors.div_ceil(UNIT_ROWS);
+        let image = MappedImage {
             map,
             geo: parsed.geo,
             dim: parsed.dim,
@@ -176,13 +188,13 @@ impl MappedImage {
             tqplus_scale: parsed.tqplus_scale,
             generation: parsed.gen,
             src,
-            cache: Mutex::new(PagedCache {
-                budget: cache_bytes.max(1),
-                used: 0,
-                order: VecDeque::new(),
-                chunks: HashMap::new(),
-            }),
-        })
+            cache,
+            units: std::iter::repeat_with(Unit::default).take(units).collect(),
+        };
+        image
+            .cache
+            .image_opened(image.assembled_bytes(image.n_vectors));
+        Ok(image)
     }
 
     pub(crate) fn dim(&self) -> usize {
@@ -208,26 +220,102 @@ impl MappedImage {
         )
     }
 
-    /// The chunk of `live` rows from `base` (`base` on a block boundary),
-    /// from the cache or assembled from the mapped pages.
-    pub(crate) fn chunk(&self, base: usize, live: usize) -> io::Result<Arc<Chunk>> {
+    /// Bytes `rows` rows take once assembled, from a block boundary.
+    fn assembled_bytes(&self, rows: usize) -> usize {
+        rows.div_ceil(BLOCK) * BLOCK * self.geo.row_bytes() + rows * size_of::<f32>()
+    }
+
+    /// The rows of unit `u`.
+    fn unit_rows(&self, u: usize) -> Range<usize> {
+        u * UNIT_ROWS..((u + 1) * UNIT_ROWS).min(self.n_vectors)
+    }
+
+    /// The chunk of `live` rows from `base` (`base` on a block boundary):
+    /// from the kept units, or assembled from the mapped pages.
+    pub(crate) fn chunk(&self, base: usize, live: usize) -> io::Result<ChunkRows<'_>> {
         debug_assert_eq!(base % BLOCK, 0);
-        let key = (base, live);
-        if let Some(chunk) = self.cache.lock().expect("chunk cache poisoned").get(key) {
-            return Ok(chunk);
+        let end = base + live;
+        if live > 0 && base / UNIT_ROWS == (end - 1) / UNIT_ROWS {
+            return self.rows_in_unit(base..end);
         }
-        let chunk = Arc::new(self.assemble(base, live)?);
-        self.cache
+        // A chunk over several units: gather each unit's part.
+        let mut out = Chunk {
+            codes: Vec::with_capacity(live.div_ceil(BLOCK) * BLOCK * self.geo.row_bytes()),
+            scales: Vec::with_capacity(live),
+        };
+        let mut at = base;
+        while at < end {
+            let stop = ((at / UNIT_ROWS + 1) * UNIT_ROWS).min(end);
+            let part = self.rows_in_unit(at..stop)?;
+            out.codes.extend_from_slice(part.codes());
+            out.scales.extend_from_slice(part.scales());
+            at = stop;
+        }
+        Ok(ChunkRows::Assembled(out))
+    }
+
+    /// Rows of one unit. Only a unit the budget has no room for is
+    /// assembled for this scan alone, and then only the rows asked for.
+    fn rows_in_unit(&self, rows: Range<usize>) -> io::Result<ChunkRows<'_>> {
+        let u = rows.start / UNIT_ROWS;
+        let Some(unit) = self.kept_unit(u)? else {
+            self.cache.count_unkept();
+            return self
+                .assemble(rows.start, rows.len())
+                .map(ChunkRows::Assembled);
+        };
+        let first = rows.start - u * UNIT_ROWS;
+        let last = first + rows.len();
+        let block_bytes = BLOCK * self.geo.row_bytes();
+        Ok(ChunkRows::Kept {
+            codes: &unit.codes[first / BLOCK * block_bytes..last.div_ceil(BLOCK) * block_bytes],
+            scales: &unit.scales[first..last],
+        })
+    }
+
+    /// Unit `u` assembled, or `None` when the budget has no room for it.
+    /// Scans that reach an unassembled unit together assemble it once: the
+    /// first does the work and the others wait for it.
+    fn kept_unit(&self, u: usize) -> io::Result<Option<&Chunk>> {
+        let unit = &self.units[u];
+        if let Some(chunk) = unit.kept.get() {
+            return Ok(Some(chunk));
+        }
+        let rows = self.unit_rows(u);
+        // The lock guards no data, so a scan that panicked while it held
+        // the lock left nothing half-written.
+        let _assembling = unit
+            .assembling
             .lock()
-            .expect("chunk cache poisoned")
-            .insert(key, Arc::clone(&chunk));
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(chunk) = unit.kept.get() {
+            return Ok(Some(chunk));
+        }
+        let Some(reserved) = self.cache.reserve(self.assembled_bytes(rows.len())) else {
+            return Ok(None);
+        };
+        // Serial while the lock is held: a pool thread that waited for its
+        // own parallel work could pick up another scan that wants this lock.
+        let mut chunk = self.gather(rows.start, rows.len())?;
+        if let Some(to_native) = pack::native_transform(self.bit_width, self.geo.row_bytes()) {
+            to_native(&mut chunk.codes);
+        }
+        let chunk = unit.kept.get_or_init(|| chunk);
+        reserved.keep();
+        Ok(Some(chunk))
+    }
+
+    /// `live` rows from `base` in the kernel's native layout, kept nowhere.
+    pub(crate) fn assemble(&self, base: usize, live: usize) -> io::Result<Chunk> {
+        let mut chunk = self.gather(base, live)?;
+        pack::apply_native_transform(&mut chunk.codes, self.bit_width, self.geo.row_bytes());
         Ok(chunk)
     }
 
     /// Gather the blocks' code bytes and scales from their units (and
     /// the header tail for the last, partial block), apply the pending
-    /// redo ops, and transform into the kernel's native layout.
-    pub(crate) fn assemble(&self, base: usize, live: usize) -> io::Result<Chunk> {
+    /// redo ops: the chunk in the sequential-blocked layout.
+    fn gather(&self, base: usize, live: usize) -> io::Result<Chunk> {
         let row_bytes = self.geo.row_bytes();
         let block_bytes = BLOCK * row_bytes;
         let first_block = base / BLOCK;
@@ -313,7 +401,6 @@ impl MappedImage {
                 scales.len()
             )));
         }
-        pack::apply_native_transform(&mut codes, self.bit_width, row_bytes);
         Ok(Chunk { codes, scales })
     }
 }

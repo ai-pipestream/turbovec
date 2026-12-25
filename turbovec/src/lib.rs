@@ -60,6 +60,7 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("turbovec requires a 64-bit target (target_pointer_width = \"64\")");
 
+mod chunk_cache;
 pub mod codebook;
 pub mod encode;
 pub mod error;
@@ -84,6 +85,7 @@ mod planes_tests;
 #[cfg(test)]
 mod planes_fork_tests;
 
+pub use chunk_cache::{ChunkCache, ChunkCacheStats};
 pub use error::{
     AddError, CalibrateError, ConstructError, FromPartsError, SearchError, StoredRowsError,
 };
@@ -1900,7 +1902,6 @@ impl TurboQuantIndex {
             });
         }
         let (_, n_byte_groups, _) = pack::blocked_geometry(self.n_vectors, self.bit_width, dim);
-        let block_bytes = n_byte_groups * BLOCK;
         let mut kept: Vec<Vec<(f32, i64)>> = vec![Vec::with_capacity(effective_k); nq];
         // One buffer is reused across queries and chunks. Both inputs to the
         // merge are already in the kernel's total order, so retaining the
@@ -1925,9 +1926,9 @@ impl TurboQuantIndex {
                         queries,
                         nq,
                         rotation,
-                        &chunk.codes[..chunk_blocks * block_bytes],
+                        chunk.codes(),
                         centroids,
-                        &chunk.scales[..live],
+                        chunk.scales(),
                         &self.tqplus_shift,
                         &self.tqplus_scale,
                         self.bit_width,
@@ -2086,7 +2087,7 @@ impl TurboQuantIndex {
             while base < self.n_vectors {
                 let live = STREAM_CHUNK_ROWS.min(self.n_vectors - base);
                 let chunk = mapped
-                    .chunk(base, live)
+                    .assemble(base, live)
                     .unwrap_or_else(|e| panic!("materialize mapped image: {e}"));
                 let (chunk_blocks, _, _) = pack::blocked_geometry(live, self.bit_width, dim);
                 data.extend_from_slice(&chunk.codes[..chunk_blocks * block_bytes]);
@@ -2394,7 +2395,7 @@ impl TurboQuantIndex {
                 None => None,
             };
             let (codes, scales): (&[u8], &[f32]) = match (&mapped_chunk, owned) {
-                (Some(c), _) => (&c.codes[..chunk_blocks * block_bytes], &c.scales[..live]),
+                (Some(c), _) => (c.codes(), c.scales()),
                 (None, Some(blocked)) => (
                     &blocked.data[byte_start..byte_start + chunk_blocks * block_bytes],
                     &self.scales[base..base + live],
@@ -3372,10 +3373,12 @@ impl TurboQuantIndex {
     /// Serve a v7 image from its file through a memory map
     /// (`src/mapped.rs`): the superblock and commit headers are parsed
     /// at open, the block units stay on their pages, and each search
-    /// assembles the chunks it scans from those pages into a bounded
-    /// cache of [`mapped::DEFAULT_CHUNK_CACHE_BYTES`]. Scores are bit for
-    /// bit what [`Self::load`] produces from the same file. The index is
-    /// read-only: `add`, `swap_remove`, `calibrate`, and `sync` refuse;
+    /// assembles the chunks it scans from those pages, keeping up to 64 MiB
+    /// of them for the next search. An index whose layout is larger pays the
+    /// assembly of the rest on every search, many times the cost of scoring
+    /// it: [`Self::load_mapped_shared`] sets the memory to spend. Scores are
+    /// bit for bit what [`Self::load`] produces from the same file. The index
+    /// is read-only: `add`, `swap_remove`, `calibrate`, and `sync` refuse;
     /// `write` and `to_bytes` materialize the layout in memory first.
     /// A v5 or v6 file is refused with the same conversion advice as `load`.
     ///
@@ -3389,7 +3392,7 @@ impl TurboQuantIndex {
         unsafe { Self::load_mapped_with_cache(path, mapped::DEFAULT_CHUNK_CACHE_BYTES) }
     }
 
-    /// [`Self::load_mapped`] with an explicit chunk cache budget in bytes.
+    /// [`Self::load_mapped`] with a chunk cache of its own of `cache_bytes`.
     ///
     /// # Safety
     ///
@@ -3400,7 +3403,23 @@ impl TurboQuantIndex {
         cache_bytes: usize,
     ) -> std::io::Result<Self> {
         // SAFETY: the caller accepts the mapping's lifetime requirement.
-        let image = unsafe { mapped::MappedImage::open(path.as_ref(), cache_bytes)? };
+        unsafe { Self::load_mapped_shared(path, &ChunkCache::with_limit(cache_bytes)) }
+    }
+
+    /// [`Self::load_mapped`] with a chunk cache shared by every index opened
+    /// with it: its budget covers them together, and
+    /// [`ChunkCache::stats`] reports what they use.
+    ///
+    /// # Safety
+    ///
+    /// The file and the storage it names must remain unchanged and untruncated
+    /// until every clone of the returned index has been dropped.
+    pub unsafe fn load_mapped_shared(
+        path: impl AsRef<Path>,
+        cache: &std::sync::Arc<ChunkCache>,
+    ) -> std::io::Result<Self> {
+        // SAFETY: the caller accepts the mapping's lifetime requirement.
+        let image = unsafe { mapped::MappedImage::open(path.as_ref(), cache.clone())? };
         Ok(Self::from_mapped(image))
     }
 

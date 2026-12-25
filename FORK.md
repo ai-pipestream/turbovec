@@ -57,8 +57,8 @@ a v7 or v8 image (either unit layout) from its file through a memory map (`turbo
 the superblock and the two commit headers are parsed at open, the block
 units stay on their pages, and each search assembles the chunks it scans
 — codes and scales gathered from the units, the commit header's pending
-redo ops applied, the stored-to-native layout transform run — into a
-bounded least-recently-used cache. Top-k over a mapped image is the
+redo ops applied, the stored-to-native layout transform run — keeping them
+in a `ChunkCache`. Top-k over a mapped image is the
 streaming scan's chunk loop with a global heap per query and the
 batch's current k-th best seeded as the next chunk's floor, so scores
 and slots are bit for bit those of a loaded index; the `.tv` encoding
@@ -90,6 +90,20 @@ Mapped top-k merges each chunk's already ordered candidates into the
 already ordered global window in linear time, reusing one scratch buffer.
 It does not re-sort an expanding candidate list per chunk; result windows
 of 10,000 or more are an ordinary serving shape for the product.
+
+Assembling a chunk costs many times what scoring it does, so a mapped scan
+is as fast as a loaded one only over chunks that are still in memory. A
+`ChunkCache` is the budget for keeping them, and
+`TurboQuantIndex::load_mapped_shared` gives many images one budget, so a
+server can bound all of its files together. Chunks are kept in fixed
+8,192-row units whatever chunk size a scan asks for, assembled once when
+several scans reach a cold one together, and never evicted while their image
+is open: a scan reads front to back, so a least-recently-used cache one
+chunk too small for an image would find nothing it kept. Past the budget
+only the rows that did not fit are assembled again. `ChunkCache::stats`
+reports the bytes used, the bytes every open image needs, and both kinds of
+assembly. `tests/chunk_cache.rs` pins equal answers under every budget and
+counts the assemblies.
 
 **Bounded row-encoding reads.** `TurboQuantIndex::stored_rows` copies a row
 range's bit-plane packed codes and per-vector scales out one 32-row block at
