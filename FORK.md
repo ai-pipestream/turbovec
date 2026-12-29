@@ -113,6 +113,23 @@ chunk cache — without materializing `packed_codes` or evicting active search
 chunks. Callers verifying or compacting sealed segments read row transcripts
 in bounded slices regardless of index size.
 
+**One query alone answers as in a batch on aarch64.** Upstream's staged
+2- and 4-bit search (#549, H102) quantised a lone query's sign tables to
+32 steps on aarch64, so that its kernel could add eight lookups in a u8, and
+kept 128 steps for batches. The shortlist and the 4-bit ranking then differed:
+on 40,000 random rows the same query returned other ids alone than in a batch
+from k = 10, and alone it missed more of the exact top k (1.18% against 0.83%
+at 4 bits, k = 1,000). The patch builds the 128-step tables for both
+(`build_sign_lut`) and makes `score_sign_block_neon` exact with them: byte
+groups whose largest sums fit a u8 together are read as pairs
+(`PairedSignLut`), and a block whose sums cannot reach the collector's floor
+is given up before its last groups are read. On one thread a query now returns
+its batch rows, ids and scores, bit for bit.
+`src/planes_fork_tests.rs::staged_*_top_k_is_deterministic` and
+`paired_sign_kernel` pin it; they only mean something on aarch64, where they
+also run under `qemu-aarch64`. x86-64 is unchanged: it never had the coarse
+tables.
+
 **The 2- and 4-bit planes layout.** Upstream 1.1 searches a planes-gated
 2- or 4-bit index in stages by default, scanning a sign plane for a
 shortlist (`TURBOVEC_2BIT_PLANES=0` and `TURBOVEC_4BIT_PLANES=0` opt out)
