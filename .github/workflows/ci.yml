@@ -47,10 +47,16 @@ jobs:
       # guaranteed to have it, so requiring it here would fail honest
       # builds. Those kernels stay single-machine-verified until a
       # designated runner or an Intel SDE leg covers them.
+      #
+      # `run_test.sh` starts each test program on Linux as an unprivileged
+      # user with its files in memory; see there. `--no-fail-fast`, because
+      # cargo otherwise stops at the first test program with a failure and
+      # says nothing about the ones after it.
       - name: turbovec test suite
         env:
           TURBOVEC_REQUIRE_SIMD: avx2
-        run: cargo test -p turbovec --release --locked
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/.github/scripts/run_test.sh
+        run: cargo test -p turbovec --release --locked --no-fail-fast
 
       # Standalone cargo project that path-deps turbovec — exercises the
       # same link path a downstream `cargo add turbovec` user hits. The
@@ -108,6 +114,7 @@ jobs:
         shell: bash
         env:
           TURBOVEC_REQUIRE_SIMD: avx2
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/.github/scripts/run_test.sh
         run: |
           set -euo pipefail
           args=()
@@ -117,7 +124,7 @@ jobs:
             args+=(--test "$name")
           done
           echo "debug suites: ${args[*]}"
-          cargo test -p turbovec --locked --lib "${args[@]}"
+          cargo test -p turbovec --locked --no-fail-fast --lib "${args[@]}"
 
   # `cargo fmt --check` is deliberately NOT part of this job. On unmodified
   # `origin/main`, rustfmt 1.8.0-stable reports 309 diff hunks across 33
