@@ -7,7 +7,7 @@
 //! packed in the host's native block layout, which is only the layout
 //! these helpers address when the host can scan it.
 
-use crate::{pack, TurboQuantIndex, BLOCK};
+use crate::{pack, Centre, TurboQuantIndex, BLOCK};
 
 /// Switch the planes layout on for this thread, with the given size gate.
 /// Also holds off the scalar-fallback test for as long as it lives: these
@@ -1278,8 +1278,8 @@ fn a_calibrated_planes_search_on_bunched_data_returns_exact_scores() {
             }
         };
         check(&ix, &base, "built");
-        // Mutations drop the centre term with the sample; the next search
-        // rebuilds both.
+        // An add extends the centre term, a removal drops it with the
+        // sample; the next search rebuilds what is missing.
         let mut base = base;
         let extra = unit_vectors(100, DIM, 74);
         ix.add(&extra);
@@ -1288,4 +1288,138 @@ fn a_calibrated_planes_search_on_bunched_data_returns_exact_scores() {
         base.swap_remove(3);
         check(&ix, &base, "after add and remove");
     }
+}
+
+/// Whether the index holds a centre term now. One it holds must be, bit for
+/// bit, what the next search would have built over every row.
+fn centre_is_what_a_build_gives(ix: &TurboQuantIndex, what: &str) -> bool {
+    let cache = ix.blocked.get().unwrap();
+    let Some(kept) = cache.centre.get() else {
+        return false;
+    };
+    let m = cache.stats.get().unwrap().m;
+    let weights = ix.tqplus_shift.iter().zip(&ix.tqplus_scale).map(|(shift, scale)| m * shift / scale);
+    let built = Centre::build(&cache.data, ix.len(), weights.collect());
+    let bits_of = |terms: &[f32]| terms.iter().map(|t| t.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits_of(&kept.weights), bits_of(&built.weights), "{what}: weights");
+    assert_eq!(bits_of(&kept.terms), bits_of(&built.terms), "{what}: terms");
+    true
+}
+
+/// An add keeps the centre term a search built and gives the new rows
+/// theirs, bit for bit what a build over all rows gives, whether the rows
+/// end inside a block, fill it, or open new ones.
+#[test]
+fn an_add_extends_the_centre_term() {
+    if !planes_supported(DIM) {
+        return;
+    }
+    let data = unit_vectors(1_100 * BLOCK + 5, DIM, 81);
+    let extra = unit_vectors(200, DIM, 82);
+    for bits in [4usize, 2] {
+        let _on = PlanesOn::new(0);
+        let mut ix = TurboQuantIndex::new(DIM, bits).unwrap();
+        ix.calibrate(&data[..1024 * DIM]).unwrap();
+        ix.add(&data);
+        let mut from = 0;
+        for rows in [1usize, 26, 1, 64, 100] {
+            let _ = ix.search(&data[..DIM], 1);
+            ix.add(&extra[from * DIM..(from + rows) * DIM]);
+            from += rows;
+            assert!(centre_is_what_a_build_gives(&ix, &format!("{bits}-bit, {rows} rows")));
+        }
+    }
+}
+
+/// Adds, removals, replacements and reloads in a random order, with a search
+/// after some of them: the centre term is what a build gives whenever there
+/// is one, and every score is the exact scan's.
+#[test]
+fn the_centre_term_survives_any_order_of_changes() {
+    if !planes_supported(DIM) {
+        return;
+    }
+    let data = unit_vectors(1_050 * BLOCK + 9, DIM, 91);
+    let fresh = unit_vectors(64, DIM, 92);
+    let queries = near_queries(&data, 4, 93);
+    for bits in [4usize, 2] {
+        let _on = PlanesOn::new(0);
+        let mut ix = TurboQuantIndex::new(DIM, bits).unwrap();
+        ix.calibrate(&data[..1024 * DIM]).unwrap();
+        ix.add(&data);
+        let (mut state, mut kept) = (0x9E37_79B9_7F4A_7C15u64, 0);
+        for step in 0..120 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let pick = (state >> 32) as usize;
+            let rows = 1 + pick % 40;
+            match state % 8 {
+                0 => ix = TurboQuantIndex::from_bytes(&ix.to_bytes()).unwrap(),
+                1 => _ = ix.swap_remove(pick % ix.len()),
+                2 => {
+                    ix.swap_remove(pick % ix.len());
+                    ix.add(&fresh[..DIM]);
+                }
+                _ => ix.add(&fresh[..rows * DIM]),
+            }
+            let what = format!("{bits}-bit, step {step}");
+            kept += usize::from(centre_is_what_a_build_gives(&ix, &what));
+            if state >> 60 < 12 {
+                let q = &queries[step % 4 * DIM..(step % 4 + 1) * DIM];
+                let near = ix.search(q, 10);
+                assert!(centre_is_what_a_build_gives(&ix, &what), "{what}: a search builds it");
+                let options = crate::SearchOptions::new().with_exhaustive(true);
+                let all = ix.try_search_with_options(q, ix.len(), options).unwrap();
+                let exact: std::collections::HashMap<i64, u32> =
+                    all.indices.iter().copied().zip(all.scores.iter().map(|s| s.to_bits())).collect();
+                for (id, score) in near.indices.iter().zip(&near.scores) {
+                    assert_eq!(exact[id], score.to_bits(), "{what}: row {id}");
+                }
+            }
+        }
+        assert!(kept > 20, "{bits}-bit: only {kept} changes kept the centre term");
+    }
+}
+
+/// Searches on other threads between the adds of a writer. Several may build
+/// the centre term at once after a removal dropped it.
+#[test]
+fn searches_beside_adds_read_a_whole_centre_term() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if !planes_supported(DIM) {
+        return;
+    }
+    let data = unit_vectors(1_050 * BLOCK + 9, DIM, 95);
+    let _on = PlanesOn::new(0);
+    let mut ix = TurboQuantIndex::new(DIM, 4).unwrap();
+    ix.calibrate(&data[..1024 * DIM]).unwrap();
+    ix.add(&data);
+    let (ix, stop) = (std::sync::RwLock::new(ix), AtomicBool::new(false));
+    std::thread::scope(|threads| {
+        for reader in 0..3 {
+            let (ix, stop, data) = (&ix, &stop, &data);
+            threads.spawn(move || {
+                let mut row = reader * 100;
+                while !stop.load(Ordering::Relaxed) {
+                    row = (row + 1) % 900;
+                    let ix = ix.read().unwrap();
+                    let found = ix.search(&data[row * DIM..(row + 1) * DIM], 5);
+                    assert_eq!(found.indices[0], row as i64);
+                    assert!(centre_is_what_a_build_gives(&ix, "beside adds"));
+                }
+            });
+        }
+        for step in 0..300 {
+            let mut ix = ix.write().unwrap();
+            ix.add(&data[step * DIM..(step + 1 + step % 3) * DIM].iter().map(|x| -x).collect::<Vec<_>>());
+            if step % 50 == 49 {
+                let last = ix.len() - 1;
+                ix.swap_remove(last);
+            }
+            drop(ix);
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
 }
