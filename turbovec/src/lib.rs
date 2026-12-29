@@ -272,9 +272,36 @@ struct BlockedCache {
     /// dropped by every mutation.
     sample: OnceLock<Option<(Vec<u8>, Vec<f32>)>>,
     /// H5 (1-bit climb): `pack::planes_centre` of this cache, one float per
-    /// vector, built on first search of a calibrated index and dropped by
-    /// every mutation alongside `sample`.
-    centre: OnceLock<Vec<f32>>,
+    /// vector, built on first search of a calibrated index. An add extends
+    /// it by the new rows; a removal drops it alongside `sample`.
+    centre: OnceLock<Centre>,
+}
+
+/// The centre term of every row, and the weights it was built with, which an
+/// add needs to give the new rows theirs.
+#[derive(Debug)]
+struct Centre {
+    weights: Vec<f32>,
+    terms: Vec<f32>,
+}
+
+impl Centre {
+    fn build(sign: &[u8], n_vectors: usize, weights: Vec<f32>) -> Self {
+        let terms = pack::planes_centre(sign, n_vectors, weights.len() / 8, &weights);
+        Self { weights, terms }
+    }
+
+    /// Give the rows past the ones already covered their terms. Those of the
+    /// covered rows stand: they depend on nothing but the row's own signs.
+    fn extend(&mut self, sign: &[u8], n_vectors: usize) {
+        let covered = self.terms.len();
+        let block = covered / BLOCK;
+        let nsg = self.weights.len() / 8;
+        let tail = &sign[block * nsg * BLOCK..];
+        let first = block * BLOCK;
+        let terms = pack::planes_centre(tail, n_vectors - first, nsg, &self.weights);
+        self.terms.extend_from_slice(&terms[covered - first..]);
+    }
 }
 
 impl BlockedCache {
@@ -1203,11 +1230,17 @@ impl TurboQuantIndex {
                 .get_mut()
                 .expect("lazy_append requires a blocked cache");
             cache.sample = OnceLock::new();
-            cache.centre = OnceLock::new();
+            // Out of the cache until the rows it covers are all there, so a
+            // panic in between leaves none rather than a short one.
+            let centre = cache.centre.take();
             if cache.is_planes() {
                 pack::planes_append_lanes(
                     &mut cache.data, &mut cache.low, &packed_codes, old_n, n, bit_width, dim,
                 );
+                if let Some(mut centre) = centre {
+                    centre.extend(&cache.data, new_n);
+                    cache.centre = OnceLock::from(centre);
+                }
             } else {
                 pack::append_lanes(&mut cache.data, &packed_codes, old_n, n, bit_width, dim);
                 cache.promote_if_due(new_n, bit_width, dim / (8 / bit_width));
@@ -1799,8 +1832,9 @@ impl TurboQuantIndex {
                     let w: Vec<f32> = (0..dim)
                         .map(|d| stats.m * self.tqplus_shift[d] / self.tqplus_scale[d])
                         .collect();
-                    pack::planes_centre(&blocked.data, self.n_vectors, dim / 8, &w)
+                    Centre::build(&blocked.data, self.n_vectors, w)
                 })
+                .terms
                 .as_slice()
             });
             Some(search::PlanesRef {

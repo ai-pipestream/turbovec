@@ -22,6 +22,14 @@ impl Drop for PlanesOn {
     }
 }
 
+/// For a test that compares two searches' scores without a [`PlanesOn`],
+/// which holds the same gate: keeps the test that forces the scalar path
+/// on the whole process from running in between. Not to be held together
+/// with a `PlanesOn`; a second read lock can block on a waiting writer.
+fn same_kernels() -> std::sync::RwLockReadGuard<'static, ()> {
+    crate::search::SCALAR_FALLBACK_GATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
 fn classic<R>(f: impl FnOnce() -> R) -> R {
     let prev = pack::PLANES_TEST.with(|c| c.replace(Some((false, usize::MAX))));
     let r = f();
@@ -217,6 +225,7 @@ fn a_planes_layout_file_serves_mapped(bits: usize, stock_threshold: bool) {
     let data = unit_vectors(n, 47 + bits as u64);
     let q = unit_vectors(4, 48 + bits as u64);
     let _on = if stock_threshold { None } else { Some(PlanesOn::new(0)) };
+    let _gate = stock_threshold.then(same_kernels);
     let mut ix = TurboQuantIndex::new(DIM, bits).unwrap();
     ix.calibrate(&data[..(2048 * DIM).min(data.len())]).unwrap();
     ix.add(&data);
@@ -312,6 +321,7 @@ fn streaming_above_the_stock_planes_threshold(bits: usize) {
     if !planes_supported_at(bits) {
         return;
     }
+    let _gate = same_kernels();
     let n = pack::PLANES_MIN_VECTORS + 7_232; // 40,000: whole and partial chunks
     let data = unit_vectors(n, 60 + bits as u64);
     let q = unit_vectors(2, 70 + bits as u64);
@@ -355,6 +365,7 @@ fn exhaustive_planes_top_k_equals_the_classic_scan(bits: usize) {
     if !planes_supported_at(bits) {
         return;
     }
+    let _gate = same_kernels();
     let n = pack::PLANES_MIN_VECTORS + 7_232;
     let data = unit_vectors(n, 80 + bits as u64);
     let q = unit_vectors(5, 90 + bits as u64);
@@ -407,6 +418,7 @@ fn staged_top_k_is_deterministic(bits: usize) {
     if !planes_supported_at(bits) {
         return;
     }
+    let _gate = same_kernels();
     let n = pack::PLANES_MIN_VECTORS + 7_232;
     let data = unit_vectors(n, 100 + bits as u64);
     let q = unit_vectors(6, 110 + bits as u64);
@@ -462,6 +474,7 @@ fn staged_4bit_top_k_is_deterministic() {
 /// every block. The rows are the same.
 #[test]
 fn one_query_of_a_large_staged_index_equals_its_batch() {
+    let _gate = same_kernels();
     for bits in [2usize, 4] {
         if !planes_supported_at(bits) {
             return;

@@ -161,6 +161,15 @@ already. `src/planes_fork_tests.rs` pins the equality at 2 and 4 bits
 (masks, seeded floors, k = 1 to past n) and pins what the staged default
 does and does not keep stable across thread counts.
 
+**The centre term survives an add.** A calibrated bit-plane index keeps
+one number per row that the staged search's first pass needs. Upstream
+drops all of them on every `add`, so the next search works them out over
+the whole index again: with one-row adds beside searches, most of a
+search's time. A row's number depends only on its own sign bits and on
+weights an add does not change, so `add` now keeps them and computes the
+new rows' alone. They are bit for bit what a rebuild gives, and results
+are unchanged. A removal still drops them.
+
 **CI toolchain install.** The fork's CI runs on Forgejo, whose
 `ubuntu-latest` runner image has no Rust toolchain, unlike the
 GitHub-hosted image upstream's workflows were written against. Every job
@@ -168,8 +177,14 @@ in `ci.yml`, `supply-chain.yml` and `mutants.yml` that runs cargo or
 rustup therefore installs its toolchain with `dtolnay/rust-toolchain`
 first: stable for the test and build jobs, the pinned clippy version for
 Clippy, the declared `rust-version` for MSRV. The patch changes only
-workflow files. The `macos-14` and `windows-latest` jobs keep their
+workflow files and their scripts. The `macos-14` and `windows-latest` jobs keep their
 matrix entries; no fork runner serves those labels, so they wait for one.
+That runner's job containers run as root, where two tests that need a
+refusing directory cannot pass, so on Linux `.github/scripts/run_test.sh`
+starts every test program, and pytest, as an unprivileged user. Forgejo does
+not serve `upload-artifact` v4 and later, so the encode fingerprint is
+uploaded and compared on GitHub only. The abi3 floor job takes Python 3.9
+from uv, because `setup-python` has none for the runner's Ubuntu 26.04.
 
 **aarch64 tests in CI.** With no arm64 runner on Forgejo, the `rust-aarch64`
 job in `ci.yml` runs the suite under `qemu-aarch64`, so that the NEON kernels
