@@ -160,8 +160,11 @@ in `ci.yml`, `supply-chain.yml` and `mutants.yml` that runs cargo or
 rustup therefore installs its toolchain with `dtolnay/rust-toolchain`
 first: stable for the test and build jobs, the pinned clippy version for
 Clippy, the declared `rust-version` for MSRV. The patch changes only
-workflow files. The `macos-14` and `windows-latest` jobs keep their
+workflow files and their scripts. The `macos-14` and `windows-latest` jobs keep their
 matrix entries; no fork runner serves those labels, so they wait for one.
+That runner's job containers run as root, where two tests that need a
+refusing directory cannot pass, so on Linux `.github/scripts/run_test.sh`
+starts every test program as an unprivileged user.
 
 ## How they are used together
 
