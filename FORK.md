@@ -144,6 +144,15 @@ already. `src/planes_fork_tests.rs` pins the equality at 2 and 4 bits
 (masks, seeded floors, k = 1 to past n) and pins what the staged default
 does and does not keep stable across thread counts.
 
+**The centre term survives an add.** A calibrated bit-plane index keeps
+one number per row that the staged search's first pass needs. Upstream
+drops all of them on every `add`, so the next search works them out over
+the whole index again: with one-row adds beside searches, most of a
+search's time. A row's number depends only on its own sign bits and on
+weights an add does not change, so `add` now keeps them and computes the
+new rows' alone. They are bit for bit what a rebuild gives, and results
+are unchanged. A removal still drops them.
+
 **CI toolchain install.** The fork's CI runs on Forgejo, whose
 `ubuntu-latest` runner image has no Rust toolchain, unlike the
 GitHub-hosted image upstream's workflows were written against. Every job
