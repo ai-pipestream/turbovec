@@ -186,6 +186,10 @@ not serve `upload-artifact` v4 and later, so the encode fingerprint is
 uploaded and compared on GitHub only. The abi3 floor job takes Python 3.9
 from uv, because `setup-python` has none for the runner's Ubuntu 26.04.
 
+**aarch64 tests in CI.** With no arm64 runner on Forgejo, the `rust-aarch64`
+job in `ci.yml` runs the suite under `qemu-aarch64`, so that the NEON kernels
+are tested on every pull request and after every upstream sync.
+
 ## How they are used together
 
 A coordinator fans a query out to N shard indexes, all calibrated

@@ -126,6 +126,81 @@ jobs:
           echo "debug suites: ${args[*]}"
           cargo test -p turbovec --locked --no-fail-fast --lib "${args[@]}"
 
+  # The suite on aarch64, emulated. The fork's Forgejo has no arm64 runner, so
+  # `macos-14` never starts there and the NEON kernels were only ever linted:
+  # a query that got other rows alone than in a batch, on aarch64 only, went
+  # unseen for two months although two tests of the suite catch it.
+  #
+  # The emulator shows what the code computes, not how fast.
+  #
+  # Two CPUs, because the kernels are picked at run time. `max` has i8mm and
+  # dotprod and runs the whole suite. `cortex-a76` (Raspberry Pi 5) has
+  # dotprod alone, so another scoring kernel runs; the scoring tests are run
+  # again on it.
+  #
+  # Left out, and nothing else:
+  #   mapped_open_keeps_resident_memory_far_below_a_load starts its own
+  #   binary again. The kernel would have to know the emulator for that
+  #   (binfmt_misc), which a container cannot set up. It also reads the
+  #   process's resident memory, which here is mostly the emulator's.
+  #
+  # The tests run as an unprivileged user: some need a directory that refuses
+  # them, and Forgejo's containers run as root. Their files go to memory,
+  # because a test that syncs thousands of times waits for the disk, not for
+  # the code (31 minutes against 2.5 for the unit tests).
+  rust-aarch64:
+    name: Rust (aarch64, emulated)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Install the emulator and the cross linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo=(); [ "$(id -u)" -eq 0 ] || sudo=(sudo)
+          "${sudo[@]}" apt-get update -q
+          "${sudo[@]}" apt-get install -qy --no-install-recommends \
+            qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Build the tests
+        run: |
+          cargo test -p turbovec --release --locked --no-run \
+            --target aarch64-unknown-linux-gnu --lib --tests
+
+      - name: turbovec test suite (aarch64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMPDIR=$(mktemp -d -p /dev/shm); chmod 1777 "$TMPDIR"; export TMPDIR
+          trap 'rm -rf "$TMPDIR"' EXIT
+          drop=""
+          if [ "$(id -u)" -eq 0 ]; then
+            drop="setpriv --reuid 65534 --regid 65534 --clear-groups "
+          fi
+          on() {
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="${drop}qemu-aarch64 -cpu $1 -L /usr/aarch64-linux-gnu"
+            shift
+            cargo test -p turbovec --release --locked \
+              --target aarch64-unknown-linux-gnu "$@"
+          }
+          on max --no-fail-fast --lib --tests -- \
+            --skip mapped_open_keeps_resident_memory_far_below_a_load
+          on cortex-a76 --no-fail-fast --lib \
+            --test kernel_correctness --test batch_matches_single \
+            --test filtering --test single_query_pool -- \
+            --skip v7_ --skip io::
+
   # `cargo fmt --check` is deliberately NOT part of this job. On unmodified
   # `origin/main`, rustfmt 1.8.0-stable reports 309 diff hunks across 33
   # files — pre-existing formatting drift, not anything this PR introduced.
