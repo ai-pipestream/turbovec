@@ -324,7 +324,10 @@ jobs:
             > "fingerprint-${{ matrix.os }}.txt"
           cat "fingerprint-${{ matrix.os }}.txt"
 
+      # Forgejo does not serve this action, and has no macOS or Windows runner
+      # to compare with.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: github.server_url == 'https://github.com'
         with:
           name: fingerprint-${{ matrix.os }}
           path: fingerprint-${{ matrix.os }}.txt
@@ -456,11 +459,13 @@ jobs:
       # oldest-glibc container run is still recommended before release.
       - name: Fork-safety tests (#147 gate)
         shell: bash
-        run: pytest turbovec-python/tests/test_fork_safety.py -v
+        run: ${{ runner.os == 'Linux' && '.github/scripts/run_test.sh' || '' }} pytest turbovec-python/tests/test_fork_safety.py -v
 
+      # A container has 64 MB of memory for the tests' files, so those of a test
+      # that passed go at once.
       - name: Run pytest
         shell: bash
-        run: pytest turbovec-python/tests/ -v
+        run: ${{ runner.os == 'Linux' && '.github/scripts/run_test.sh' || '' }} pytest turbovec-python/tests/ -v -o tmp_path_retention_policy=failed
 
   # The wheel is abi3-py39: one artifact claims 3.9 through 3.14, but the
   # `python` matrix above only ever runs 3.11. Import-testing the floor on
@@ -506,26 +511,25 @@ jobs:
           python -m pip install maturin
           maturin build --release --locked --out dist
 
-      # Now switch to the floor and load that same artifact.
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.9"
-
+      # Now switch to the floor and load that same artifact. uv brings its own
+      # 3.9: setup-python has none for the Ubuntu of Forgejo's runners.
       - name: Install the wheel on the abi3 floor and exercise it
         shell: bash
         working-directory: turbovec-python
         run: |
-          python -VV
-          python -m pip install --upgrade pip
-          python -m pip install pytest numpy
-          python -m pip install dist/*.whl
+          python -m pip install uv
+          floor() {
+            uv run --no-project --python 3.9 --with pytest --with numpy \
+              --with dist/*.whl python "$@"
+          }
+          floor -VV
           # Import first: a limited-API violation fails here, before any
           # test collection noise.
-          python -c "import turbovec; print(turbovec.__file__)"
+          floor -c "import turbovec; print(turbovec.__file__)"
           # Then the core suites. The integration extras are not installed
           # here — several do not support 3.9 — so those files skip
           # themselves via importorskip, which is the intended shape.
-          python -m pytest tests/test_index.py tests/test_id_map.py -q
+          floor -m pytest tests/test_index.py tests/test_id_map.py -q
 
   # pyproject.toml promises `haystack-ai>=2.23.0` and `agno>=2.5.4`, but the
   # matrix above installs `>=2.0` for both and pip resolves that to the newest

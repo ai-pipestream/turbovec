@@ -181,7 +181,10 @@ workflow files and their scripts. The `macos-14` and `windows-latest` jobs keep 
 matrix entries; no fork runner serves those labels, so they wait for one.
 That runner's job containers run as root, where two tests that need a
 refusing directory cannot pass, so on Linux `.github/scripts/run_test.sh`
-starts every test program as an unprivileged user.
+starts every test program, and pytest, as an unprivileged user. Forgejo does
+not serve `upload-artifact` v4 and later, so the encode fingerprint is
+uploaded and compared on GitHub only. The abi3 floor job takes Python 3.9
+from uv, because `setup-python` has none for the runner's Ubuntu 26.04.
 
 ## How they are used together
 

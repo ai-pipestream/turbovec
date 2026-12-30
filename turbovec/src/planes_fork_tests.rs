@@ -474,6 +474,7 @@ fn staged_4bit_top_k_is_deterministic() {
 /// every block. The rows are the same.
 #[test]
 fn one_query_of_a_large_staged_index_equals_its_batch() {
+    let _gate = same_kernels();
     for bits in [2usize, 4] {
         if !planes_supported_at(bits) {
             return;
