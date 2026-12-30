@@ -567,54 +567,6 @@ pub(crate) unsafe fn score_4bit_block_neon(
     n_vectors: usize,
     out: &mut [f32; BLOCK],
 ) {
-    score_lut_block_neon::<false>(
-        blocked_codes, uint8_luts, block_offset, n_byte_groups, scale, bias, vec_scales,
-        base_vec, n_vectors, out,
-    )
-}
-
-/// H102: [`score_4bit_block_neon`] for tables capped at
-/// [`SIGN_LUT_CAP_NEON`]. Eight lookups then fit a u8, so four byte-groups
-/// are summed in u8 and widened once instead of once per group.
-///
-/// Single-query only. The 4-query kernel does not take the same change:
-/// with 16 u16 accumulators it has no registers for the u8 partials
-/// (x0.95 as written, x0.90 scanning a block in two halves).
-#[cfg(target_arch = "aarch64")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn score_sign_block_neon(
-    blocked_codes: &[u8],
-    uint8_luts: &[u8],
-    block_offset: usize,
-    n_byte_groups: usize,
-    scale: f32,
-    bias: f32,
-    vec_scales: &[f32],
-    base_vec: usize,
-    n_vectors: usize,
-    out: &mut [f32; BLOCK],
-) {
-    score_lut_block_neon::<true>(
-        blocked_codes, uint8_luts, block_offset, n_byte_groups, scale, bias, vec_scales,
-        base_vec, n_vectors, out,
-    )
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn score_lut_block_neon<const DEFER: bool>(
-    blocked_codes: &[u8],
-    uint8_luts: &[u8],
-    block_offset: usize,
-    n_byte_groups: usize,
-    scale: f32,
-    bias: f32,
-    vec_scales: &[f32],
-    base_vec: usize,
-    n_vectors: usize,
-    out: &mut [f32; BLOCK],
-) {
     use std::arch::aarch64::*;
 
     let mask = vdupq_n_u8(0x0F);
@@ -637,29 +589,6 @@ unsafe fn score_lut_block_neon<const DEFER: bool>(
 
         // 4-group unrolled inner loop. Interleaves lookups to hide latency of vqtbl1q_u8
         let mut g = g_start;
-        if DEFER {
-            while g + 3 < g_end {
-                let lp = luts_base.add(g * 32);
-                let cp = codes_base.add(g * BLOCK);
-                let mut t0 = vdupq_n_u8(0);
-                let mut t1 = vdupq_n_u8(0);
-                for j in 0..4 {
-                    let lut_hi = vld1q_u8(lp.add(j * 32));
-                    let lut_lo = vld1q_u8(lp.add(j * 32 + 16));
-                    let c0 = vld1q_u8(cp.add(j * BLOCK));
-                    let c1 = vld1q_u8(cp.add(j * BLOCK + 16));
-                    let s0 = vaddq_u8(vqtbl1q_u8(lut_lo, vandq_u8(c0, mask)), vqtbl1q_u8(lut_hi, vshrq_n_u8(c0, 4)));
-                    let s1 = vaddq_u8(vqtbl1q_u8(lut_lo, vandq_u8(c1, mask)), vqtbl1q_u8(lut_hi, vshrq_n_u8(c1, 4)));
-                    t0 = if j == 0 { s0 } else { vaddq_u8(t0, s0) };
-                    t1 = if j == 0 { s1 } else { vaddq_u8(t1, s1) };
-                }
-                accum[0] = vaddw_u8(accum[0], vget_low_u8(t0));
-                accum[1] = vaddw_u8(accum[1], vget_high_u8(t0));
-                accum[2] = vaddw_u8(accum[2], vget_low_u8(t1));
-                accum[3] = vaddw_u8(accum[3], vget_high_u8(t1));
-                g += 4;
-            }
-        }
         while g + 3 < g_end {
             let lp0 = luts_base.add(g * 32);
             let lp1 = luts_base.add((g + 1) * 32);
@@ -704,16 +633,268 @@ unsafe fn score_lut_block_neon<const DEFER: bool>(
             g += 1;
         }
 
-        // Flush: uint16 → float via NEON widening + fused multiply-add
-        for i in 0..4 {
-            // Split uint16x8 into two uint32x4, convert to float32x4
-            let lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(accum[i])));
-            let hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(accum[i])));
-            // fa += scale * val  (bias is added once after all flushes)
-            fa[i * 2] = vfmaq_f32(fa[i * 2], v_scale, lo);
-            fa[i * 2 + 1] = vfmaq_f32(fa[i * 2 + 1], v_scale, hi);
+        flush_block_neon(&mut fa, &accum, v_scale);
+    }
+
+    write_block_neon(&fa, vec_scales, base_vec, n_vectors, out);
+}
+
+/// A query's sign tables reordered so that most byte-groups are read two at
+/// a time by [`score_sign_block_neon`].
+///
+/// Two groups may be summed in u8 before widening when the largest entries of
+/// their four sub-tables add up to at most 255. The sums, and so the scores,
+/// are then exactly those of [`score_4query_block_neon`], which widens every
+/// group: a query gets the same shortlist alone as in a batch. Table entries
+/// go up to 127, but only the widest sub-table reaches that, so most groups
+/// find a partner once wide ones are matched with narrow ones.
+#[cfg(target_arch = "aarch64")]
+pub(crate) struct PairedSignLut {
+    /// The 32-byte tables, in the order of `offsets`.
+    luts: Vec<u8>,
+    /// Where in a block each table's codes start: per u16 flush, first the
+    /// pairs (two consecutive entries each), then the groups without a
+    /// partner.
+    offsets: Vec<u32>,
+    /// Pairs in each u16 flush of `FLUSH_EVERY` groups.
+    pairs: Vec<usize>,
+    /// The last `late` entries are pairs of the narrowest groups, which add
+    /// at most `late_most` to a lane between them. A block whose sums cannot
+    /// reach the floor even with that is given up without reading them. Zero
+    /// for tables of more than one flush.
+    late: usize,
+    late_most: u32,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl PairedSignLut {
+    /// Partners are looked for this many groups at a time, so that a block's
+    /// codes are still read almost in order. Divides `FLUSH_EVERY`.
+    const WINDOW: usize = 16;
+
+    pub(crate) fn new(uint8_luts: &[u8], n_byte_groups: usize) -> Self {
+        let table = |g: usize| &uint8_luts[g * 32..(g + 1) * 32];
+        let largest = |half: &[u8]| half.iter().copied().max().unwrap_or(0) as u32;
+        // Each group's largest sum of two lookups, and the group.
+        let sizes: Vec<(u32, u32)> = (0..n_byte_groups)
+            .map(|g| (largest(&table(g)[..16]) + largest(&table(g)[16..]), g as u32))
+            .collect();
+
+        // About one group in 24 is left for last. Fewer save less when a
+        // block is given up, more leave the bound too loose to give it up.
+        let mut late: Vec<(u32, u32)> = Vec::new();
+        if (16..=FLUSH_EVERY).contains(&n_byte_groups) {
+            late = sizes.clone();
+            late.sort_unstable();
+            late.truncate(2 * n_byte_groups.div_ceil(48));
+            if late.chunks(2).any(|p| p[0].0 + p[1].0 > u8::MAX as u32) {
+                late.clear();
+            }
+        }
+
+        let mut order: Vec<u32> = Vec::with_capacity(n_byte_groups);
+        let mut pairs = Vec::new();
+        for flush in sizes.chunks(FLUSH_EVERY) {
+            let mut paired: Vec<u32> = Vec::new();
+            let mut alone: Vec<u32> = Vec::new();
+            for window in flush.chunks(Self::WINDOW) {
+                let mut by_size: Vec<(u32, u32)> =
+                    window.iter().copied().filter(|e| !late.contains(e)).collect();
+                by_size.sort_unstable();
+                // The widest group left takes the narrowest one; if even that
+                // does not fit, nothing does.
+                let mut rest = by_size.as_slice();
+                while let [(small, a), middle @ .., (large, b)] = rest {
+                    if small + large <= u8::MAX as u32 {
+                        paired.extend([*a, *b]);
+                        rest = middle;
+                    } else {
+                        alone.push(*b);
+                        rest = &rest[..rest.len() - 1];
+                    }
+                }
+                alone.extend(rest.iter().map(|&(_, g)| g));
+            }
+            pairs.push(paired.len() / 2);
+            order.append(&mut paired);
+            order.append(&mut alone);
+        }
+        order.extend(late.iter().map(|&(_, g)| g));
+
+        Self {
+            luts: order.iter().flat_map(|&g| table(g as usize)).copied().collect(),
+            offsets: order.iter().map(|&g| g * BLOCK as u32).collect(),
+            pairs,
+            late: late.len(),
+            late_most: late.iter().map(|&(size, _)| size).sum(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table(&self, at: usize) -> &[u8] {
+        &self.luts[at * 32..(at + 1) * 32]
+    }
+
+    /// Where each pair starts, the late ones included.
+    #[cfg(test)]
+    pub(crate) fn pair_starts(&self) -> Vec<usize> {
+        let n = self.offsets.len();
+        let early = self.pairs.iter().enumerate();
+        early
+            .flat_map(|(flush, &p)| (0..p).map(move |i| flush * FLUSH_EVERY + 2 * i))
+            .chain((n - self.late..n).step_by(2))
+            .collect()
+    }
+}
+
+/// [`score_4bit_block_neon`] for a sign plane, with the byte-groups in the
+/// order of `lut`: two groups are summed in u8 and widened once wherever
+/// that cannot overflow. Same scores, bit for bit.
+///
+/// With `floor`, a block that holds no score above it may be given up before
+/// its last groups are read and its scores worked out: returns `false` and
+/// leaves `out` alone.
+///
+/// Single-query only. The 4-query kernel does not take the same change:
+/// with 16 u16 accumulators it has no registers for the u8 partials
+/// (H102: x0.95 as written, x0.90 scanning a block in two halves).
+///
+/// Inlined so that a scan sets its registers up once, not once per block.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn score_sign_block_neon(
+    blocked_codes: &[u8],
+    lut: &PairedSignLut,
+    block_offset: usize,
+    n_byte_groups: usize,
+    scale: f32,
+    bias: f32,
+    vec_scales: &[f32],
+    base_vec: usize,
+    n_vectors: usize,
+    floor: Option<f32>,
+    out: &mut [f32; BLOCK],
+) -> bool {
+    use std::arch::aarch64::*;
+
+    debug_assert!(lut.offsets.len() == n_byte_groups && lut.luts.len() == n_byte_groups * 32);
+    let mask = vdupq_n_u8(0x0F);
+    let v_scale = vdupq_n_f32(scale);
+    let mut fa = [vdupq_n_f32(bias); 8];
+    let codes_base = blocked_codes.as_ptr().add(block_offset);
+    let luts_base = lut.luts.as_ptr();
+
+    // One group's four lookups, as u8 sums for both halves of the block. The
+    // table at `at` is read against its own group's codes.
+    let sums = |at: usize| {
+        let lp = luts_base.add(at * 32);
+        let cp = codes_base.add(*lut.offsets.get_unchecked(at) as usize);
+        let (lut_hi, lut_lo) = (vld1q_u8(lp), vld1q_u8(lp.add(16)));
+        let (c0, c1) = (vld1q_u8(cp), vld1q_u8(cp.add(16)));
+        (
+            vaddq_u8(vqtbl1q_u8(lut_lo, vandq_u8(c0, mask)), vqtbl1q_u8(lut_hi, vshrq_n_u8(c0, 4))),
+            vaddq_u8(vqtbl1q_u8(lut_lo, vandq_u8(c1, mask)), vqtbl1q_u8(lut_hi, vshrq_n_u8(c1, 4))),
+        )
+    };
+    let widen = |accum: &mut [uint16x8_t; 4], (s0, s1): (uint8x16_t, uint8x16_t)| {
+        accum[0] = vaddw_u8(accum[0], vget_low_u8(s0));
+        accum[1] = vaddw_u8(accum[1], vget_high_u8(s0));
+        accum[2] = vaddw_u8(accum[2], vget_low_u8(s1));
+        accum[3] = vaddw_u8(accum[3], vget_high_u8(s1));
+    };
+
+    for (batch, &pairs) in lut.pairs.iter().enumerate() {
+        let start = batch * FLUSH_EVERY;
+        let end = (start + FLUSH_EVERY).min(n_byte_groups - lut.late);
+        let alone = start + 2 * pairs;
+        let mut accum = [vdupq_n_u16(0); 4];
+        let pair = |accum: &mut [uint16x8_t; 4], at: usize| {
+            let ((a0, a1), (b0, b1)) = (sums(at), sums(at + 1));
+            widen(accum, (vaddq_u8(a0, b0), vaddq_u8(a1, b1)));
+        };
+        let mut at = start;
+        // Two pairs a turn: narrow cores are short of issue slots, not only
+        // of vector units.
+        while at + 4 <= alone {
+            pair(&mut accum, at);
+            pair(&mut accum, at + 2);
+            at += 4;
+        }
+        if at < alone {
+            pair(&mut accum, at);
+        }
+        for at in alone..end {
+            widen(&mut accum, sums(at));
+        }
+        // Most blocks of a seeded scan hold nothing above the floor. The
+        // block's largest sum so far, plus the most the late groups can add,
+        // under its largest scale bounds every lane's score, rounding
+        // included: both steps are monotone, and scales are never negative.
+        if let (Some(floor), 1, true) = (floor, lut.pairs.len(), base_vec + BLOCK <= n_vectors) {
+            let top = lut.late_most
+                + vmaxvq_u16(vmaxq_u16(
+                    vmaxq_u16(accum[0], accum[1]),
+                    vmaxq_u16(accum[2], accum[3]),
+                )) as u32;
+            let p = vec_scales.as_ptr().add(base_vec);
+            let m0 = vmaxq_f32(vld1q_f32(p), vld1q_f32(p.add(4)));
+            let m1 = vmaxq_f32(vld1q_f32(p.add(8)), vld1q_f32(p.add(12)));
+            let m2 = vmaxq_f32(vld1q_f32(p.add(16)), vld1q_f32(p.add(20)));
+            let m3 = vmaxq_f32(vld1q_f32(p.add(24)), vld1q_f32(p.add(28)));
+            let widest = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+            if scale.mul_add(top as f32, bias).max(0.0) * widest <= floor {
+                return false;
+            }
+        }
+        for at in (n_byte_groups - lut.late..n_byte_groups).step_by(2) {
+            pair(&mut accum, at);
+        }
+        flush_block_neon(&mut fa, &accum, v_scale);
+    }
+
+    write_block_neon(&fa, vec_scales, base_vec, n_vectors, out);
+    true
+}
+
+/// Add one flush of u16 sums to a block's float scores.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn flush_block_neon(
+    fa: &mut [std::arch::aarch64::float32x4_t; 8],
+    accum: &[std::arch::aarch64::uint16x8_t; 4],
+    v_scale: std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
+
+    // Flush: uint16 → float via NEON widening + fused multiply-add
+    for i in 0..4 {
+        // Split uint16x8 into two uint32x4, convert to float32x4
+        let lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(accum[i])));
+        let hi = vcvtq_f32_u32(vmovl_u16(vget_high_u16(accum[i])));
+        // fa += scale * val  (bias is added once after all flushes)
+        fa[i * 2] = vfmaq_f32(fa[i * 2], v_scale, lo);
+        fa[i * 2 + 1] = vfmaq_f32(fa[i * 2 + 1], v_scale, hi);
+    }
+}
+
+/// Apply `vec_scales` to a block's scores and write them out; lanes past
+/// `n_vectors` get `NEG_INFINITY`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn write_block_neon(
+    fa: &[std::arch::aarch64::float32x4_t; 8],
+    vec_scales: &[f32],
+    base_vec: usize,
+    n_vectors: usize,
+    out: &mut [f32; BLOCK],
+) {
+    use std::arch::aarch64::*;
 
     // Write 32 scores to output buffer, applying vec_scales
     let end = (base_vec + BLOCK).min(n_vectors);
@@ -907,6 +1088,10 @@ unsafe fn search_multi_query_avx2(
                         if !mask_allows(m, base_vec + lane) { continue; }
                     }
                     let score = block_out[lane];
+                    // Floor gate: while filling, *hmin still holds the
+                    // caller's floor seed (NEG_INFINITY when no floor, so
+                    // this is a no-op then).
+                    if score <= *hmin { continue; }
                     if *sz < k {
                         hs[*sz] = score;
                         hi[*sz] = (base_vec + lane) as u64;
@@ -2032,6 +2217,9 @@ unsafe fn avx2_post_flush_heap_update(
                 if !mask_allows(am, base_vec + lane) { continue; }
             }
             let score = block_out[lane];
+            // Floor gate: while filling, *hmin still holds the caller's
+            // floor seed (NEG_INFINITY when no floor: no-op).
+            if score <= *hmin { continue; }
             if *sz < k {
                 hs[*sz] = score;
                 hi[*sz] = (base_vec + lane) as u64;
@@ -3208,6 +3396,12 @@ unsafe fn neon_block_topk_update(
                 continue;
             }
         }
+        // Floor gate: while filling, *hmin still holds the caller's floor
+        // seed (NEG_INFINITY when no floor: no-op). Once full, this is the
+        // same strict comparison the else-if below applies.
+        if s <= *hmin {
+            continue;
+        }
         if *sz < k {
             hs[*sz] = s;
             hi[*sz] = (base_vec + lane) as u64;
@@ -3794,6 +3988,29 @@ pub(crate) fn block_pair_has_allowed(mask: Option<&[u64]>, base_vec_pair: usize)
     }
 }
 
+/// Largest `f32` strictly less than `x` (one ULP down), with
+/// `next_down(NEG_INFINITY) = NEG_INFINITY` and `next_down(+INFINITY) =
+/// f32::MAX`. Hand-rolled because `f32::next_down` stabilized in Rust
+/// 1.86 and the crate's MSRV is 1.81. `x` must not be NaN (the public
+/// API rejects NaN thresholds before reaching here).
+pub(crate) fn next_down_f32(x: f32) -> f32 {
+    debug_assert!(!x.is_nan());
+    if x == f32::NEG_INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        // Covers +0.0 and -0.0: the next value down is -f32::MIN_POSITIVE's
+        // smallest subnormal.
+        return -f32::from_bits(1);
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f32::from_bits(bits - 1)
+    } else {
+        f32::from_bits(bits + 1)
+    }
+}
+
 /// Per-query scalar scoring writing into caller-provided heap arrays.
 /// Used by the non-x86_64 / non-aarch64 scalar fallback at the bottom
 /// of `search`, AND as the x86_64 fallback inside the SIMD-dispatch
@@ -3860,6 +4077,12 @@ fn score_query_into_heap(
                 score += qlut_scale * qlut_uint8[g * 32 + 16 + lo] as f32;
             }
             score *= vec_scales[vi];
+            // Floor gate: while filling, *heap_min still holds the caller's
+            // floor seed (NEG_INFINITY when no floor: no-op). Once full,
+            // this is the same strict comparison the else-if below applies.
+            if score <= *heap_min {
+                continue;
+            }
             if *heap_sz < k {
                 heap_s[*heap_sz] = score;
                 heap_i[*heap_sz] = vi as u64;
@@ -3926,6 +4149,16 @@ fn calibrate_queries(
 /// contribute to the top-k. The returned per-query result count is
 /// `min(k, popcount(mask))`.
 ///
+/// `initial_threshold`: score floor seeding the top-k cutoff. Candidates
+/// scoring strictly below it are never collected, exactly as if `k`
+/// results at that score had already been observed; ties at the floor
+/// survive. `f32::NEG_INFINITY` disables the floor (every insert/skip
+/// site compares against a cutoff that starts at the floor seed, and
+/// `score <= NEG_INFINITY` is false for every real score, so the
+/// disabled case is behavior-identical to the pre-floor kernel). A row
+/// whose floor excludes candidates holds fewer than `k` real results
+/// and is padded to `k` with `(NEG_INFINITY, -1)` entries.
+///
 /// Returns (scores_flat, indices_flat) each of length nq * effective_k.
 ///
 /// Crate-internal (soundness-critical). The unsafe SIMD kernels index
@@ -3953,6 +4186,7 @@ pub(crate) fn search(
     k: usize,
     mask: Option<&[u64]>,
     planes: Option<PlanesRef<'_>>,
+    initial_threshold: f32,
 ) -> (Vec<f32>, Vec<i64>) {
     let n_allowed = match mask {
         Some(m) => m.iter().map(|w| w.count_ones() as usize).sum::<usize>(),
@@ -3962,6 +4196,11 @@ pub(crate) fn search(
     if k == 0 {
         return (Vec::new(), Vec::new());
     }
+    // The heap cutoffs are seeded one ULP below the floor so acceptance
+    // (`score > cutoff`) keeps scores exactly equal to the floor — the
+    // documented "ties at the floor survive" contract, mirroring the
+    // strict `>` the full-heap path already uses.
+    let floor_seed = next_down_f32(initial_threshold);
     let n_byte_groups = dim / (8 / bits);
 
     // Rotate each query row in place with the same deterministic
@@ -4049,10 +4288,7 @@ pub(crate) fn search(
             None => std::borrow::Cow::Borrowed(q_for_lut.as_slice()),
         };
         let sign_luts: Vec<QueryNeonLut> = per_query(nq, |qi| {
-            let mut lut = build_sign_lut(
-                &q_for_sign[qi * dim..(qi + 1) * dim], m, dim,
-                cfg!(target_arch = "aarch64") && nq == 1,
-            );
+            let mut lut = build_sign_lut(&q_for_sign[qi * dim..(qi + 1) * dim], m, dim);
             lut.bias += bias_corrs[qi];
             lut
         });
@@ -4088,10 +4324,7 @@ pub(crate) fn search(
         let plain_luts: Vec<QueryNeonLut> =
             if refines && cfg!(target_arch = "aarch64") && bits == 4 && centre.is_some() {
                 per_query(nq, |qi| {
-                    let mut lut = build_sign_lut(
-                        &q_for_lut[qi * dim..(qi + 1) * dim], m, dim,
-                        cfg!(target_arch = "aarch64") && nq == 1,
-                    );
+                    let mut lut = build_sign_lut(&q_for_lut[qi * dim..(qi + 1) * dim], m, dim);
                     lut.bias += bias_corrs[qi];
                     lut
                 })
@@ -4263,14 +4496,10 @@ pub(crate) fn search(
                 Vec::new()
             };
             if !short_q.is_empty() && nq > 1 {
-                // A lone short query scans through the single-query kernel,
-                // which on aarch64 reads the deferred-widening tables.
-                let deferred = cfg!(target_arch = "aarch64") && short_q.len() == 1;
                 let sub_luts: Vec<QueryNeonLut> = short_q
                     .iter()
                     .map(|&qi| {
-                        let mut lut =
-                            build_sign_lut(&q_for_sign[qi * dim..(qi + 1) * dim], m, dim, deferred);
+                        let mut lut = build_sign_lut(&q_for_sign[qi * dim..(qi + 1) * dim], m, dim);
                         lut.bias += bias_corrs[qi];
                         lut
                     })
@@ -4347,15 +4576,29 @@ pub(crate) fn search(
         } else {
             (ids, refine)
         };
-        return rerank_legacy(
+        let (mut scores, mut ids) = rerank_legacy(
             exact_luts, exact4, &ids, refine.as_ref(), first_done, nq, blocked_codes, low_rows,
             vec_scales, dim / 8, n_low, k,
         );
+        // The sign scan ranks by an estimate, so the floor cannot gate it;
+        // it applies to the exact rescored rows instead. Each row is sorted
+        // best first, so the sub-floor entries are its tail, and they
+        // become the same (NEG_INFINITY, -1) padding a seeded scan returns.
+        for (s, i) in scores.iter_mut().zip(ids.iter_mut()) {
+            if *s < initial_threshold || *i < 0 {
+                *s = f32::NEG_INFINITY;
+                *i = -1;
+            }
+        }
+        return (scores, ids);
     }
 
+    // The floor rides the kernels' per-query starting thresholds.
+    let floor_seeds =
+        (floor_seed > f32::NEG_INFINITY).then(|| vec![floor_seed; nq]);
     scan_with_luts(
         &query_luts, nq, blocked_codes, vec_scales, bits, n_byte_groups, n_byte_groups * BLOCK,
-        n_vectors, n_blocks, k, mask, false, None, SingleHooks::default(),
+        n_vectors, n_blocks, k, mask, false, floor_seeds.as_deref(), SingleHooks::default(),
     )
 }
 
@@ -5153,16 +5396,12 @@ fn quantise_tables(float_vals: &[f32], mins: &[f32], inv_scale: f32, max_lut: f3
     }
 }
 
-/// H102: largest entry of a sign table read by the deferred-widening
-/// aarch64 kernel.
-const SIGN_LUT_CAP_NEON: f32 = 31.0;
-
 /// H99: per-query nibble LUTs over a sign plane. Byte-group `g` covers dims
 /// `8g..8g+8`; the high nibble indexes the first sub-table (dims `8g..8g+4`,
 /// first dim in the top bit), the low nibble the second. Entry `p` is
 /// `sum_j (+-m) * q[d + j]`, quantised to u8 exactly as the 2-bit tables
 /// are, so every kernel that scores those scores these.
-pub(crate) fn build_sign_lut(q_rot_row: &[f32], m: f32, dim: usize, deferred: bool) -> QueryNeonLut {
+pub(crate) fn build_sign_lut(q_rot_row: &[f32], m: f32, dim: usize) -> QueryNeonLut {
     let n_groups = dim / 8;
     let mut float_vals = vec![0.0f32; n_groups * 32];
     let mut uint8_luts = vec![0u8; n_groups * 32];
@@ -5192,13 +5431,10 @@ pub(crate) fn build_sign_lut(q_rot_row: &[f32], m: f32, dim: usize, deferred: bo
             }
         }
     }
-    // H102: one query on aarch64 scans with a kernel that adds eight
-    // lookups in u8 before widening, so its entries are capped at 31
-    // (8 * 31 = 248). The sign score only ranks a shortlist, and its
-    // distance from the exact score is far larger than this rounding.
-    // Batches keep the 7-bit table: their kernel does not defer (see
-    // `score_sign_block_neon`), and the refine pass reads these tables.
-    let max_lut: f32 = if deferred { SIGN_LUT_CAP_NEON } else { 127.0 };
+    // One query and a batch read the same tables, on every architecture, so
+    // they shortlist and rank the same candidates. (H102 capped a lone
+    // query's entries at 31 on aarch64; see `PairedSignLut`.)
+    let max_lut = 127.0f32;
     let scale = if max_span > 0.0 { max_span / max_lut } else { 1.0 };
     let (scale, inv_scale) = if scale >= f32::MIN_POSITIVE { (scale, 1.0 / scale) } else { (1.0, 1.0) };
     quantise_tables(&float_vals, &mins, inv_scale, max_lut, &mut uint8_luts);
@@ -5670,7 +5906,7 @@ fn rerank_legacy(
         all_scores.extend(c.iter().map(|p| p.0));
         all_scores.extend(std::iter::repeat(f32::NEG_INFINITY).take(pad));
         all_indices.extend(c.iter().map(|p| p.1));
-        all_indices.extend(std::iter::repeat(0i64).take(pad));
+        all_indices.extend(std::iter::repeat(-1i64).take(pad));
     }
     (all_scores, all_indices)
 }
@@ -5739,6 +5975,8 @@ fn scan_with_luts(
     fn scan_range_neon<const MASKED: bool>(
         codes: &[u8],
         lut: &QueryNeonLut,
+        paired: Option<&PairedSignLut>,
+        give_up: bool,
         n_byte_groups: usize,
         scales_slice: &[f32],
         block_bytes: usize,
@@ -5798,11 +6036,14 @@ fn scan_with_luts(
                         codes, &lut.uint8_luts, b * block_bytes, n_byte_groups,
                         lut.scale, lut.bias, scales_slice, base, range_vecs, &mut out[0],
                     );
-                } else if buffered {
-                    score_sign_block_neon(
-                        codes, &lut.uint8_luts, b * block_bytes, n_byte_groups,
-                        lut.scale, lut.bias, scales_slice, base, range_vecs, &mut out[0],
-                    );
+                } else if let Some(paired) = paired {
+                    let floor = give_up.then_some(heap_min);
+                    if !score_sign_block_neon(
+                        codes, paired, b * block_bytes, n_byte_groups,
+                        lut.scale, lut.bias, scales_slice, base, range_vecs, floor, &mut out[0],
+                    ) {
+                        continue;
+                    }
                 } else {
                     score_4bit_block_neon(
                         codes, &lut.uint8_luts, b * block_bytes, n_byte_groups,
@@ -5901,6 +6142,11 @@ fn scan_with_luts(
                     continue;
                 }
                 if heap.len() < k {
+                    // Floor gate while filling: heap_min still holds the
+                    // floor seed (NEG_INFINITY when unseeded: no-op).
+                    if s <= heap_min {
+                        continue;
+                    }
                     heap.push((s, (base + lane) as u64));
                     if heap.len() == k {
                         heap_mi = 0;
@@ -5945,6 +6191,12 @@ fn scan_with_luts(
         heap_min0: f32,
         hooks: SingleHooks<'_>,
     ) -> (Vec<f32>, Vec<i64>) {
+        // A buffered scan is a sign-plane scan (`planes_buffered_supported`).
+        let paired = buffered.then(|| PairedSignLut::new(&lut.uint8_luts, n_byte_groups));
+        // Giving a block up before scoring it costs a look at its largest sum
+        // and scale. That pays while most blocks hold no candidate, which is
+        // while the collectors (`k` each) are small against the index.
+        let give_up = n_vectors >= 128 * k;
         let n_threads = single_query_workers(mask, n_blocks);
         // One range per thread, and H103 measured that this is right rather
         // than merely inherited. Giving rayon 4 or 8 ranges per thread to
@@ -5986,13 +6238,13 @@ fn scan_with_luts(
                 // slower unmasked at one thread.
                 let heap = if mask_slice.is_some() {
                     scan_range_neon::<true>(
-                        codes, lut, n_byte_groups, scales_slice, block_bytes,
-                        range_blocks, range_vecs, k, mask_slice, buffered, heap_min0,
+                        codes, lut, paired.as_ref(), give_up, n_byte_groups, scales_slice,
+                        block_bytes, range_blocks, range_vecs, k, mask_slice, buffered, heap_min0,
                     )
                 } else {
                     scan_range_neon::<false>(
-                        codes, lut, n_byte_groups, scales_slice, block_bytes,
-                        range_blocks, range_vecs, k, None, buffered, heap_min0,
+                        codes, lut, paired.as_ref(), give_up, n_byte_groups, scales_slice,
+                        block_bytes, range_blocks, range_vecs, k, None, buffered, heap_min0,
                     )
                 };
                 let mut v = heap
@@ -6936,7 +7188,7 @@ fn scan_with_luts(
                 let mut heap_s = vec![f32::NEG_INFINITY; k];
                 let mut heap_i = vec![0u64; k];
                 let mut heap_sz = 0usize;
-                let mut heap_min = f32::NEG_INFINITY;
+                let mut heap_min = seed_of(qi);
                 let mut heap_mi = 0usize;
                 score_query_into_heap(
                     &qlut.uint8_luts,
@@ -6971,6 +7223,9 @@ fn scan_with_luts(
     // tens of megabytes written and read back, one query at a time, for a
     // batch at a large shortlist.
     let k = if buffered { k.div_ceil(2) } else { k };
+    // Rows can come up short only when a floor excluded candidates; pad
+    // them to k with an explicit (NEG_INFINITY, -1) sentinel so a padding
+    // entry can never be mistaken for slot 0.
     let mut all_scores = Vec::with_capacity(nq * k);
     let mut all_indices = Vec::with_capacity(nq * k);
     for (s, i) in &results {
@@ -6979,7 +7234,7 @@ fn scan_with_luts(
         all_scores.extend_from_slice(&s[..n]);
         all_scores.extend(std::iter::repeat(f32::NEG_INFINITY).take(pad));
         all_indices.extend_from_slice(&i[..n]);
-        all_indices.extend(std::iter::repeat(0i64).take(pad));
+        all_indices.extend(std::iter::repeat(-1i64).take(pad));
     }
 
     (all_scores, all_indices)
@@ -7416,6 +7671,38 @@ mod gate_tests {
                     assert_eq!(a8[dst + 16 + r * 8 + j], pd.weights[q4 * 8 + slot], "odd dim, oct {q8} row {r} j {j}");
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_down_f32;
+
+    #[test]
+    fn next_down_f32_matches_contract() {
+        // One ULP below a positive normal.
+        assert!(next_down_f32(1.0) < 1.0);
+        assert_eq!(next_down_f32(1.0), f32::from_bits(1.0f32.to_bits() - 1));
+        // One ULP below a negative normal moves further negative.
+        assert!(next_down_f32(-1.0) < -1.0);
+        // Zeroes (both signs) step to the smallest negative subnormal.
+        assert!(next_down_f32(0.0) < 0.0);
+        assert!(next_down_f32(-0.0) < 0.0);
+        // Infinities: NEG_INFINITY is a fixed point; +INFINITY caps at MAX.
+        assert_eq!(next_down_f32(f32::NEG_INFINITY), f32::NEG_INFINITY);
+        assert_eq!(next_down_f32(f32::INFINITY), f32::MAX);
+        // The defining property on a spread of values: strictly less, and
+        // nothing representable in between (next value up restores x).
+        for &x in &[1e-30f32, 0.5, 1.0, 3.5, 1e30, f32::MAX, -2.5e-7, -7e12] {
+            let d = next_down_f32(x);
+            assert!(d < x, "next_down({x}) = {d} is not strictly less");
+            let restored = if d < 0.0 {
+                f32::from_bits(d.to_bits() - 1)
+            } else {
+                f32::from_bits(d.to_bits() + 1)
+            };
+            assert_eq!(restored, x, "next_down({x}) skipped a representable value");
         }
     }
 }
